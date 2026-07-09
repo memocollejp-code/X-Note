@@ -1,0 +1,12 @@
+/* style.css の末尾に追記してください（X-Note用の最小限の追加CSS） */
+
+.x-tab-group {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.x-tab-group .btn {
+  flex: 1;
+  min-height: 44px;
+}
