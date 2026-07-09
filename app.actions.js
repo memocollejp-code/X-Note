@@ -1,11 +1,30 @@
 /* ---------- app.actions.js ---------- */
 'use strict';
-const Actions = {};
+/* 修正: const（トップレベルスコープ）はwindowに紐付かず、
+   HTML内のインラインonchange/onclick等から「Actions is not defined」となるため、
+   window直下に明示的に公開し、ファイル間・インライン属性の双方から安全に参照できるようにする */
+window.Actions = window.Actions || {};
+const Actions = window.Actions;
+
+/* ===== [A:validate-content] ここから ===== */
+/* 修正: 新規投稿ではValidator.validateで空入力をブロックしていたが、
+   投稿編集（post-open内の保存処理）では簡易チェックのみで空文字のまま保存できてしまっていた。
+   新規・編集の両方から同じ判定ロジックを呼べるよう共通関数として切り出し、window直下に公開する。 */
+function _validatePostContent(content) {
+  return Validator.validate(content, [
+    { check: Validator.isNotEmpty, message: '投稿内容を入力してください' }
+  ]);
+}
+window._validatePostContent = _validatePostContent;
+/* ===== [A:validate-content] ここまで ===== */
 
 /* ===== [A:platform-switch] ここから ===== */
 /* ホーム画面：X/noteタブの切り替え */
+/* 修正: _homePlatformはapp.views.jsのトップレベルletのため、ここから直接代入すると
+   （'use strict'下では未宣言変数への代入がReferenceErrorになる）クラッシュしていた。
+   app.views.js側でwindow._homePlatformとして公開し、ここではwindow経由で更新する */
 Actions['platform-switch'] = (el) => {
-  _homePlatform = el.dataset.platform;
+  window._homePlatform = el.dataset.platform;
   router.refresh();
 };
 /* ===== [A:platform-switch] ここまで ===== */
@@ -25,11 +44,10 @@ Actions['post-add'] = (el) => {
   const platform = form.querySelector('[name="platform"]').value;
   const contentInput = form.querySelector('[name="content"]');
   const content = contentInput.value.trim();
+  const postedAtInput = form.querySelector('[name="postedAt"]');
   const errorEl = document.getElementById('contentError');
 
-  const { valid, errors } = Validator.validate(content, [
-    { check: Validator.isNotEmpty, message: '投稿内容を入力してください' }
-  ]);
+  const { valid, errors } = window._validatePostContent(content);
   if (!valid) {
     errorEl.textContent = errors[0];
     contentInput.classList.add('is-invalid');
@@ -38,11 +56,22 @@ Actions['post-add'] = (el) => {
   errorEl.textContent = '';
   contentInput.classList.remove('is-invalid');
 
+  const now = new Date();
+  /* 修正: new Date(postedAtInput.value) だと環境によってUTC解釈され9時間ズレる恐れがあるため、
+     window._localDatetimeInputToISO でローカル時刻として明示的にパースしてからISO化する */
+  const postedAtISO = window._localDatetimeInputToISO(
+    postedAtInput ? postedAtInput.value : '',
+    now.toISOString()
+  );
+
   const post = {
     id: crypto.randomUUID(),
     platform,
     content,
-    createdAt: new Date().toISOString()
+    createdAt: now.toISOString(),
+    postedAt: postedAtISO,
+    postedAtHistory: [],
+    updatedAt: now.toISOString()
   };
   state.update({ posts: [...state.get('posts'), post] });
   AutoSave.clear('input-draft');
@@ -52,10 +81,11 @@ Actions['post-add'] = (el) => {
 /* ===== [A:post-add] ここまで ===== */
 
 /* ===== [A:post-open] ここから ===== */
-/* 投稿一覧画面：タップで反応記録の入力・編集・削除を行うモーダルを開く */
+/* 投稿一覧画面：タップで内容・投稿日時の編集＋反応記録の入力・削除を行うモーダルを開く */
 /* 修正: let（トップレベルスコープ）はwindowに紐付かず、
    HTML内のインラインoninputから参照できないため、window直下に変更 */
 window._reactionDraft = {};
+window._postEditDraft = {};
 
 Actions['post-open'] = async (el) => {
   const postId = el.dataset.id;
@@ -71,6 +101,11 @@ Actions['post-open'] = async (el) => {
     sales: existing?.sales ?? 0
   };
 
+  window._postEditDraft = {
+    content: post.content,
+    postedAt: post.postedAt || post.createdAt
+  };
+
   const field = (key, label) => `
     <div class="form-group">
       <label class="form-label">${label}</label>
@@ -79,8 +114,44 @@ Actions['post-open'] = async (el) => {
     </div>
   `;
 
+  const history = Array.isArray(post.postedAtHistory) ? post.postedAtHistory : [];
+  const historyHtml = history.length
+    ? `
+      <div class="form-group">
+        <label class="form-label">投稿日時の変更履歴</label>
+        <div class="list">
+          ${history
+            .slice()
+            .reverse()
+            .map(
+              (h) => `
+                <div class="list-item">
+                  <div class="list-item-body">
+                    <div class="list-item-sub">変更前：${window.esc(DateUtil.format(h.postedAt, 'YYYY-MM-DD HH:mm'))}</div>
+                    <div class="list-item-sub">変更日：${window.esc(DateUtil.format(h.changedAt, 'YYYY-MM-DD HH:mm'))}</div>
+                  </div>
+                </div>
+              `
+            )
+            .join('')}
+        </div>
+      </div>
+    `
+    : '';
+
   const content = `
-    <div class="sub">${esc(post.content.slice(0, 60))}</div>
+    <div class="form-group">
+      <label class="form-label">投稿内容</label>
+      <textarea class="form-textarea" rows="4"
+        oninput="window._postEditDraft.content = this.value">${window.esc(post.content)}</textarea>
+    </div>
+    <div class="form-group">
+      <label class="form-label">投稿した日時</label>
+      <input type="datetime-local" class="form-input"
+        value="${window._toDatetimeLocalString(new Date(window._postEditDraft.postedAt))}"
+        oninput="window._postEditDraft.postedAt = window._localDatetimeInputToISO(this.value, window._postEditDraft.postedAt)">
+    </div>
+    ${historyHtml}
     ${field('views', '表示回数')}
     ${field('likes', 'いいね数')}
     ${field('saves', '保存数')}
@@ -89,7 +160,7 @@ Actions['post-open'] = async (el) => {
   `;
 
   const result = await Modal.open({
-    title: '反応記録',
+    title: '投稿の編集・反応記録',
     content,
     buttons: [
       { label: '削除', value: 'delete', variant: 'danger' },
@@ -99,25 +170,66 @@ Actions['post-open'] = async (el) => {
   });
 
   if (result === 'save') {
-    const reactions = state.get('reactions');
-    if (existing) {
-      state.update({
-        reactions: reactions.map((r) => (r.id === existing.id ? { ...r, ...window._reactionDraft } : r))
-      });
-    } else {
-      state.update({
-        reactions: [
-          ...reactions,
+    const trimmedContent = (window._postEditDraft.content ?? '').trim();
+    /* 修正: 従来は空文字チェックのみ（トリム後の真偽値判定）で、
+       Validator側の判定ルールと乖離していた。新規作成時と全く同じ
+       window._validatePostContent を通し、エラー内容もValidator準拠のメッセージに統一する */
+    const { valid, errors } = window._validatePostContent(trimmedContent);
+    if (!valid) {
+      Toast.error(errors[0]);
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const prevPostedAt = post.postedAt || post.createdAt;
+    const newPostedAt = window._postEditDraft.postedAt || prevPostedAt;
+    /* 修正: 文字列の単純比較（!==）だと秒・ミリ秒の差だけで「変更あり」と誤判定され、
+       日時を変えていなくても履歴が積み上がっていた。分単位までが一致していれば
+       「変更なし」とみなす _isSameMinute で判定する。
+       ※ 誤って「変更なし」に倒れ過ぎないよう、判定対象は常に
+         newPostedAt（今回保存する値）とprevPostedAt（直前の値）の2値のみに限定し、
+         ロジックを複雑化させていない。ユーザーが1分単位でも日時を変えれば
+         必ずfalseになり、履歴は正しく残る。 */
+    const postedAtChanged = !window._isSameMinute(newPostedAt, prevPostedAt);
+
+    /* 修正: state.update({ posts: ... }) と state.update({ reactions: ... }) を
+       2回に分けて呼んでいたため、途中の再描画で古い状態が一瞬挟まる
+       データ競合（先祖返り）や、無駄な再描画が発生していた。
+       posts・reactions のどちらも「更新前のstate.get()の結果」を先に読み切ってから
+       新しい配列を組み立てておき、最後に1回のstate.updateへまとめて渡すことで、
+       ・posts更新の勢いでreactionsが消える（またはその逆）ような上書き消去を防ぎ
+       （＝渡さなかったキーはstate.update内部でそのまま維持される既存の
+         浅いマージ仕様に従い、両方のキーを同じオブジェクトに含めて明示的に渡す）、
+       ・レンダリングも1回で完結させる。 */
+    const updatedPosts = state.get('posts').map((p) => {
+      if (p.id !== postId) return p;
+      return {
+        ...p,
+        content: trimmedContent,
+        postedAt: newPostedAt,
+        postedAtHistory: postedAtChanged
+          ? [...(p.postedAtHistory || []), { postedAt: prevPostedAt, changedAt: now }]
+          : (p.postedAtHistory || []),
+        updatedAt: now
+      };
+    });
+
+    const currentReactions = state.get('reactions');
+    const updatedReactions = existing
+      ? currentReactions.map((r) => (r.id === existing.id ? { ...r, ...window._reactionDraft } : r))
+      : [
+          ...currentReactions,
           {
             id: crypto.randomUUID(),
             postId,
             ...window._reactionDraft,
-            createdAt: new Date().toISOString()
+            createdAt: now
           }
-        ]
-      });
-    }
-    Toast.success('反応を記録しました');
+        ];
+
+    state.update({ posts: updatedPosts, reactions: updatedReactions });
+
+    Toast.success('投稿を更新しました');
     router.refresh();
   } else if (result === 'delete') {
     const ok = await Modal.confirm('この投稿と反応記録を削除しますか？', {
